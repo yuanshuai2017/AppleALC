@@ -1,0 +1,29 @@
+<dict>
+	<key>LayoutID</key>
+	<integer>24</integer>
+	<key>PathMapRef</key>
+	<array>
+		<dict>
+			<key>CodecID</key>
+			<array>
+				<integer>283904151</integer>
+			</array>
+			<key>IdleTimeout</key>
+			<integer>0</integer>
+			<key>Inputs</key>
+			<array>
+				<string>Mic</string>
+			</array>
+			<key>IntSpeaker</key>
+			<dict/>
+			<key>Mic</key>
+			<dict/>
+			<key>Outputs</key>
+			<array>
+				<string>IntSpeaker</string>
+			</array>
+			<key>PathMapID</key>
+			<integer>24</integer>
+		</dict>
+	</array>
+</dict>
