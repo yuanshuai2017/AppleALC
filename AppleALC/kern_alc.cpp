@@ -240,10 +240,16 @@ void AlcEnabler::updateProperties() {
 				}
 			}
 
+#ifndef HAVE_ANALOG_AUDIO
 			if (!enableHdaVerbs) {
 				DBGLOG("alc", "no verb support requested, disabling");
 				ADDPR(kextList)[KextIdIOHDAFamily].switchOff();
 			}
+#else
+			if (!enableHdaVerbs) {
+				DBGLOG("alc", "keeping IOHDAFamily verb hook active for analog anti-pop sequencing");
+			}
+#endif
 
 			if (enableAlcDelay) {
 				DBGLOG("alc", "has delay support requested, enabling");
@@ -669,10 +675,106 @@ void AlcEnabler::validateControllers() {
 }
 
 #ifdef HAVE_ANALOG_AUDIO
+static void *findH3CMegaBookCodecDevice(IOService *hdaCodec) {
+	if (!hdaCodec)
+		return nullptr;
+
+	auto func = hdaCodec->getParentEntry(gIOServicePlane);
+	if (!func)
+		return nullptr;
+
+	auto subsys = OSDynamicCast(OSNumber, func->getProperty("IOHDACodecFunctionSubsystemID"));
+	if (!subsys || subsys->unsigned32BitValue() != 0x193D5001U)
+		return nullptr;
+
+	auto parent = func->getParentEntry(gIOServicePlane);
+	while (parent) {
+		auto mc = parent->getMetaClass();
+		if (mc && mc->getClassName() && strcmp(mc->getClassName(), "IOHDACodecDevice") == 0)
+			return reinterpret_cast<void *>(parent);
+		parent = parent->getParentEntry(gIOServicePlane);
+	}
+	return nullptr;
+}
+
+static unsigned int execAlcVerb(void *dev, uint16_t nid, uint16_t verb, uint16_t param) {
+	unsigned int out = 0;
+	auto shared = AlcEnabler::getShared();
+	if (dev && shared && shared->orgIOHDACodecDevice_executeVerb) {
+		FunctionCast(AlcEnabler::IOHDACodecDevice_executeVerb, shared->orgIOHDACodecDevice_executeVerb)(
+			dev, nid, verb, param, &out, true);
+	}
+	return out;
+}
+
 IOReturn AlcEnabler::performPowerChange(IOService *hdaDriver, uint32_t from, uint32_t to, unsigned int *timer) {
+	auto hdaCodec = hdaDriver ? OSDynamicCast(IOService, hdaDriver->getParentEntry(gIOServicePlane)) : nullptr;
+	void *h3cDev = (hdaCodec && callbackAlc->orgIOHDACodecDevice_executeVerb) ? findH3CMegaBookCodecDevice(hdaCodec) : nullptr;
+
+	if (h3cDev) {
+		auto eapdProp = OSDynamicCast(OSBoolean, hdaCodec->getProperty("alc-eapd-on"));
+		bool eapdOn = eapdProp ? eapdProp->getValue() : false;
+
+		if (to == ALCAudioDeviceSleep) {
+			// Mute speakers and shut down external amplifier (EAPD) BEFORE codec drops to D3.
+			SYSLOG("alc", "H3C anti-pop: pre-sleep mute & EAPD off (from %u to %u, eapdOn=%d)", from, to, eapdOn);
+			execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
+			execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
+			IOSleep(15);
+			execAlcVerb(h3cDev, 0x14, 0x70c, 0x00);
+			IOSleep(40);
+			hdaCodec->setProperty("alc-eapd-on", kOSBooleanFalse);
+			hdaCodec->setProperty("alc-sleep-status", kOSBooleanTrue);
+			return FunctionCast(performPowerChange, callbackAlc->orgPerformPowerChange)(hdaDriver, from, to, timer);
+		}
+
+		if (!eapdOn) {
+			// Keep EAPD OFF while AppleHDADriver transitions DACs/Pins from D3 -> D0.
+			execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
+			execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
+			execAlcVerb(h3cDev, 0x14, 0x70c, 0x00);
+
+			IOReturn ret = FunctionCast(performPowerChange, callbackAlc->orgPerformPowerChange)(hdaDriver, from, to, timer);
+
+			if (to == ALCAudioDeviceActive) {
+				SYSLOG("alc", "H3C anti-pop: post-D0 settle & soft EAPD on (from %u to %u)", from, to);
+				unsigned int amp14L = execAlcVerb(h3cDev, 0x14, 0xb, 0xa000);
+				unsigned int amp14R = execAlcVerb(h3cDev, 0x14, 0xb, 0x8000);
+				unsigned int amp15L = execAlcVerb(h3cDev, 0x15, 0xb, 0xa000);
+				unsigned int amp15R = execAlcVerb(h3cDev, 0x15, 0xb, 0x8000);
+
+				execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
+				execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
+				execAlcVerb(h3cDev, 0x01, 0x705, 0x00);
+				execAlcVerb(h3cDev, 0x02, 0x705, 0x00);
+				execAlcVerb(h3cDev, 0x03, 0x705, 0x00);
+				execAlcVerb(h3cDev, 0x14, 0x705, 0x00);
+				execAlcVerb(h3cDev, 0x15, 0x705, 0x00);
+				execAlcVerb(h3cDev, 0x14, 0x707, 0x40);
+				execAlcVerb(h3cDev, 0x15, 0x707, 0x40);
+
+				// Let codec Vref / output coupling caps stabilize while external amp is still off.
+				IOSleep(120);
+
+				// Power on external amplifier while pins are muted, then wait for amp soft-start.
+				execAlcVerb(h3cDev, 0x14, 0x70c, 0x02);
+				IOSleep(40);
+
+				// Restore exact pin mute states set by AppleHDADriver.
+				execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0xa000 | (amp14L & 0xff)));
+				execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0x9000 | (amp14R & 0xff)));
+				execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0xa000 | (amp15L & 0xff)));
+				execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0x9000 | (amp15R & 0xff)));
+
+				hdaCodec->setProperty("alc-eapd-on", kOSBooleanTrue);
+				hdaCodec->setProperty("alc-sleep-status", kOSBooleanFalse);
+			}
+			return ret;
+		}
+	}
+
 	IOReturn ret = FunctionCast(performPowerChange, callbackAlc->orgPerformPowerChange)(hdaDriver, from, to, timer);
 
-	auto hdaCodec = hdaDriver ? OSDynamicCast(IOService, hdaDriver->getParentEntry(gIOServicePlane)) : nullptr;
 	if (hdaCodec) {
 		auto pinStatus = OSDynamicCast(OSBoolean, hdaCodec->getProperty("alc-pinconfig-status"));
 		auto sleepStatus = OSDynamicCast(OSBoolean, hdaCodec->getProperty("alc-sleep-status"));
