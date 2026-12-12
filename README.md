@@ -1,3 +1,10 @@
+> **Custom Branch (`h3c-megabook14-lnl`) — H3C MegaBook 14 (Intel Lunar Lake `8086:a828` + Realtek ALC897)**  
+> 本分支在原版 AppleALC 基础上加入了 Intel Lunar Lake-M (`0xA828`) 原生控制器支持、H3C MegaBook 14 四扬声器 + 内置麦（Layout `24/25/26`，含内核原生 H3C 原厂 10 段 APO EQ）、`0x193D5001` 开机/睡眠/唤醒防爆音 EAPD 时序以及 `S0ixStandby -s0ixd3` 慢开机 `D3hot → D0` 救援。  
+> 👉 **完整中文说明与配置指南见：[README_H3C_MegaBook14.md](README_H3C_MegaBook14.md)**  
+> 👉 **整机 EFI 与文档仓库：[yuanshuai2017/H3C-MegaBook-Hackintosh](https://github.com/yuanshuai2017/H3C-MegaBook-Hackintosh)**
+
+---
+
 AppleALC
 ========
 
