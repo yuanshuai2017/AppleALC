@@ -253,9 +253,9 @@ void AlcEnabler::updateProperties() {
 
 			if (enableAlcDelay) {
 				DBGLOG("alc", "has delay support requested, enabling");
-			} else {
-				progressState |= ProcessingState::PatchHDAController;
 			}
+			// Always hook AppleHDAController::start so we can rescue HDEF if another
+			// driver (e.g. S0ixStandby -s0ixd3) put 00:1f.3 into PCI D3hot during a slow boot.
 		}
 
 		DeviceInfo::deleter(devInfo);
@@ -365,8 +365,54 @@ IOService *AlcEnabler::gfxProbe(IOService *ctrl, IOService *provider, SInt32 *sc
 	return FunctionCast(gfxProbe, callbackAlc->orgGfxProbe)(ctrl, provider, score);
 }
 
+static void ensureHdaPciD0(IOService *provider) {
+	auto pci = provider ? static_cast<IOPCIDevice *>(provider->metaCast("IOPCIDevice")) : nullptr;
+	if (!pci)
+		return;
+
+	uint8_t pmCap = 0;
+	if (auto capNum = OSDynamicCast(OSNumber, provider->getProperty("acpi-pmcap-offset"))) {
+		uint32_t off = capNum->unsigned32BitValue();
+		if (off >= 0x40 && off <= 0xF8 && pci->configRead8(off) == 0x01)
+			pmCap = static_cast<uint8_t>(off);
+	}
+	if (!pmCap) {
+		uint16_t status = pci->configRead16(0x06);
+		if (status & 0x0010) {
+			uint8_t cap = pci->configRead8(0x34) & 0xFC;
+			for (int i = 0; i < 48 && cap >= 0x40; i++) {
+				if (pci->configRead8(cap) == 0x01) {
+					pmCap = cap;
+					break;
+				}
+				cap = pci->configRead8(cap + 1) & 0xFC;
+			}
+		}
+	}
+
+	if (pmCap) {
+		uint16_t pmcsr = pci->configRead16(pmCap + 4);
+		if ((pmcsr & 0x0003) != 0) {
+			SYSLOG("alc", "HDA PCI %s stuck in D%u (pmcsr=0x%04x, cap=0x%02x), waking to D0 before start",
+				safeString(provider->getName()), pmcsr & 3, pmcsr, pmCap);
+			pci->configWrite16(pmCap + 4, static_cast<uint16_t>(pmcsr & ~0x0003U));
+			IOSleep(15);
+			uint16_t cmd = pci->configRead16(0x04);
+			if ((cmd & 0x0006) != 0x0006)
+				pci->configWrite16(0x04, static_cast<uint16_t>(cmd | 0x0006U));
+			uint32_t tcsel = 0;
+			if (WIOKit::getOSDataValue(provider, "alctcsel", tcsel) && tcsel) {
+				uint8_t val = pci->configRead8(0x44);
+				pci->configWrite8(0x44, static_cast<uint8_t>(val & 0xF8U));
+			}
+		}
+	}
+}
+
 bool AlcEnabler::AppleHDAController_start(IOService* service, IOService* provider)
 {
+	ensureHdaPciD0(provider);
+
 	uint32_t delay = 0;
 	if (lilu_get_boot_args("alcdelay", &delay, sizeof(delay))) {
 		DBGLOG("alc", "found alc-delay override %u", delay);
