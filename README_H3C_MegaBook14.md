@@ -39,8 +39,8 @@
 4. **`5e39462` — H3C (`0x193D5001`) 硬件防爆音 EAPD 上下电时序**（`AppleALC/kern_alc.cpp` + `PinConfigs`）
    - 仅精准匹配 `IOHDACodecFunctionSubsystemID == 0x193D5001`，不影响其他机型：
      - **开机阶段**：`ConfigData` 末尾保持 `0x14/0x15` 静音且 `EAPD` 关闭（`0143b080 0153b080 01470c00`），消除跑码加载驱动时的爆音；
-     - **进睡眠 / 关机前**：在 `performPowerChange(..., to = Sleep)` 掉 `D3` 之前，先静音 `0x14/0x15` → 延时 15ms → 关闭 `EAPD (01470c00)` → 延时 40ms，消除进睡眠爆音；
-     - **开机 / 唤醒首次发声时**：保持 `EAPD` 关闭完成 `D3 → D0` 直流偏置充电 → 延时 120ms 充稳 → 静音下打开 `EAPD (01470c02)` → 延时 40ms 功放软启动 → 恢复原静音状态。稳态运行后零延时透传。
+     - **进睡眠 / 关机前**：在 `performPowerChange(..., to = Sleep)` 掉 `D3` 之前，先保存用户当前 `0x14/0x15` 静音状态（`alc-saved-amp14/15`）→ 静音 `0x14/0x15` → 延时 15ms → 关闭 `EAPD (01470c00)` → 延时 40ms，消除进睡眠爆音；
+     - **开机 / 唤醒恢复时**（`Idle` 或 `Active` 均触发）：保持 `EAPD` 关闭完成 `D3 → D0` 直流偏置充电 → 延时 120ms 充稳 → 静音下打开 `EAPD (01470c02)` → 延时 40ms 功放软启动 → 按睡眠前保存的状态精准还原 `0x14/0x15`（冷启动默认解除静音），彻底避免唤醒仅触发 `0 → 1 (Idle)` 时功放保持关闭的问题。稳态运行后零延时透传。
 5. **`0a192b2` — `S0ixStandby -s0ixd3` 慢开机 `D3hot → D0` 自动救援**（`AppleALC/kern_alc.cpp`）
    - 当开机超过 60 秒时，`S0ixStandby` 的 `-s0ixd3` 可能在 `SimpleHDA` 加载 `AppleHDAController` 之前将 `00:1f.3` 提前置入 PCI `D3hot`，导致 `AppleHDAController` 读出 `GCTL = 0xFFFF` 并退出。
    - 在 `AppleHDAController::start()` 钩子执行前自动检测 PCI `PMCSR`（`0x54`）：若处于非 `D0` 则拉回 `D0`（延时 15ms、恢复 PCI `Command` Memory/BusMaster 并补清 `TCSEL = TC0`），在不关闭 `-s0ixd3` 的前提下彻底避免偶发音频消失。

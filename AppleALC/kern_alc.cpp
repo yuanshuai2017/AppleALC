@@ -762,8 +762,23 @@ IOReturn AlcEnabler::performPowerChange(IOService *hdaDriver, uint32_t from, uin
 		bool eapdOn = eapdProp ? eapdProp->getValue() : false;
 
 		if (to == ALCAudioDeviceSleep) {
+			// Save user's real pin mute states before muting for pre-sleep anti-pop.
+			uint32_t saved14 = ((execAlcVerb(h3cDev, 0x14, 0xb, 0xa000) & 0xffU) << 8) |
+			                   (execAlcVerb(h3cDev, 0x14, 0xb, 0x8000) & 0xffU);
+			uint32_t saved15 = ((execAlcVerb(h3cDev, 0x15, 0xb, 0xa000) & 0xffU) << 8) |
+			                   (execAlcVerb(h3cDev, 0x15, 0xb, 0x8000) & 0xffU);
+			if (auto n14 = OSNumber::withNumber(saved14, 32)) {
+				hdaCodec->setProperty("alc-saved-amp14", n14);
+				n14->release();
+			}
+			if (auto n15 = OSNumber::withNumber(saved15, 32)) {
+				hdaCodec->setProperty("alc-saved-amp15", n15);
+				n15->release();
+			}
+
 			// Mute speakers and shut down external amplifier (EAPD) BEFORE codec drops to D3.
-			SYSLOG("alc", "H3C anti-pop: pre-sleep mute & EAPD off (from %u to %u, eapdOn=%d)", from, to, eapdOn);
+			SYSLOG("alc", "H3C anti-pop: pre-sleep mute & EAPD off (from %u to %u, eapdOn=%d, saved=0x%04x/0x%04x)",
+				from, to, eapdOn, saved14, saved15);
 			execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
 			execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
 			IOSleep(15);
@@ -774,47 +789,47 @@ IOReturn AlcEnabler::performPowerChange(IOService *hdaDriver, uint32_t from, uin
 			return FunctionCast(performPowerChange, callbackAlc->orgPerformPowerChange)(hdaDriver, from, to, timer);
 		}
 
-		if (!eapdOn) {
+		if (!eapdOn && (to == ALCAudioDeviceIdle || to == ALCAudioDeviceActive)) {
 			// Keep EAPD OFF while AppleHDADriver transitions DACs/Pins from D3 -> D0.
-			execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
-			execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
 			execAlcVerb(h3cDev, 0x14, 0x70c, 0x00);
 
 			IOReturn ret = FunctionCast(performPowerChange, callbackAlc->orgPerformPowerChange)(hdaDriver, from, to, timer);
 
-			if (to == ALCAudioDeviceActive) {
-				SYSLOG("alc", "H3C anti-pop: post-D0 settle & soft EAPD on (from %u to %u)", from, to);
-				unsigned int amp14L = execAlcVerb(h3cDev, 0x14, 0xb, 0xa000);
-				unsigned int amp14R = execAlcVerb(h3cDev, 0x14, 0xb, 0x8000);
-				unsigned int amp15L = execAlcVerb(h3cDev, 0x15, 0xb, 0xa000);
-				unsigned int amp15R = execAlcVerb(h3cDev, 0x15, 0xb, 0x8000);
+			uint32_t saved14 = 0x0000;
+			uint32_t saved15 = 0x0000;
+			if (auto n14 = OSDynamicCast(OSNumber, hdaCodec->getProperty("alc-saved-amp14")))
+				saved14 = n14->unsigned32BitValue();
+			if (auto n15 = OSDynamicCast(OSNumber, hdaCodec->getProperty("alc-saved-amp15")))
+				saved15 = n15->unsigned32BitValue();
 
-				execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
-				execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
-				execAlcVerb(h3cDev, 0x01, 0x705, 0x00);
-				execAlcVerb(h3cDev, 0x02, 0x705, 0x00);
-				execAlcVerb(h3cDev, 0x03, 0x705, 0x00);
-				execAlcVerb(h3cDev, 0x14, 0x705, 0x00);
-				execAlcVerb(h3cDev, 0x15, 0x705, 0x00);
-				execAlcVerb(h3cDev, 0x14, 0x707, 0x40);
-				execAlcVerb(h3cDev, 0x15, 0x707, 0x40);
+			SYSLOG("alc", "H3C anti-pop: post-D0 settle & soft EAPD on (from %u to %u, restore=0x%04x/0x%04x)",
+				from, to, saved14, saved15);
 
-				// Let codec Vref / output coupling caps stabilize while external amp is still off.
-				IOSleep(120);
+			execAlcVerb(h3cDev, 0x14, 0x3, 0xb080);
+			execAlcVerb(h3cDev, 0x15, 0x3, 0xb080);
+			execAlcVerb(h3cDev, 0x01, 0x705, 0x00);
+			execAlcVerb(h3cDev, 0x02, 0x705, 0x00);
+			execAlcVerb(h3cDev, 0x03, 0x705, 0x00);
+			execAlcVerb(h3cDev, 0x14, 0x705, 0x00);
+			execAlcVerb(h3cDev, 0x15, 0x705, 0x00);
+			execAlcVerb(h3cDev, 0x14, 0x707, 0x40);
+			execAlcVerb(h3cDev, 0x15, 0x707, 0x40);
 
-				// Power on external amplifier while pins are muted, then wait for amp soft-start.
-				execAlcVerb(h3cDev, 0x14, 0x70c, 0x02);
-				IOSleep(40);
+			// Let codec Vref / output coupling caps stabilize while external amp is still off.
+			IOSleep(120);
 
-				// Restore exact pin mute states set by AppleHDADriver.
-				execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0xa000 | (amp14L & 0xff)));
-				execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0x9000 | (amp14R & 0xff)));
-				execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0xa000 | (amp15L & 0xff)));
-				execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0x9000 | (amp15R & 0xff)));
+			// Power on external amplifier while pins are muted, then wait for amp soft-start.
+			execAlcVerb(h3cDev, 0x14, 0x70c, 0x02);
+			IOSleep(40);
 
-				hdaCodec->setProperty("alc-eapd-on", kOSBooleanTrue);
-				hdaCodec->setProperty("alc-sleep-status", kOSBooleanFalse);
-			}
+			// Restore pre-sleep pin mute states (default unmuted on cold boot).
+			execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0xa000 | ((saved14 >> 8) & 0xff)));
+			execAlcVerb(h3cDev, 0x14, 0x3, static_cast<uint16_t>(0x9000 | (saved14 & 0xff)));
+			execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0xa000 | ((saved15 >> 8) & 0xff)));
+			execAlcVerb(h3cDev, 0x15, 0x3, static_cast<uint16_t>(0x9000 | (saved15 & 0xff)));
+
+			hdaCodec->setProperty("alc-eapd-on", kOSBooleanTrue);
+			hdaCodec->setProperty("alc-sleep-status", kOSBooleanFalse);
 			return ret;
 		}
 	}
